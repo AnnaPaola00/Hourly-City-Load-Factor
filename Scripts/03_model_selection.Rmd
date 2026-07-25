@@ -1,0 +1,669 @@
+---
+title: "Model comparison via WAIC and posterior predictive check"
+output:
+  html_document:
+    df_print: paged
+    mathjax: default
+editor_options:
+  markdown:
+    wrap: 72
+---
+This notebook RELOADS the fitted models from output/saved_models/
+(it does NOT refit them). It computes WAIC for
+H = 1..5, builds the comparison table, and selects the best model.
+Then, for the selected model, it computes the posterior predictive
+density, overlays it on the empirical histogram, and checks whether
+the modes are recovered.
+
+```{r setup, include=FALSE}
+# Setting project root as working directory (so "Data/..." paths work)
+if (requireNamespace("rstudioapi", quietly = TRUE) && rstudioapi::isAvailable()) {
+  knitr::opts_knit$set(root.dir = rstudioapi::getActiveProject())
+}
+```
+
+
+```{r}
+# Load shared functions and dataset
+source("Scripts/functions.R")
+lf <- load_load_factor()
+y <- lf$load_factor   # replace with the actual column name
+dim(lf)   # expected: 2000 rows, 3 columns
+```
+
+For each observation, the response variable is:
+
+$$
+0 < y_i < 1
+$$
+
+where \(y_i\) is the observed hourly load factor.
+
+
+For the single Beta model, the likelihood is:
+
+$$
+y_i \mid a, b \sim \mathrm{Beta}(a,b)
+$$
+
+The pointwise log-likelihood for posterior sample \(s\) is:
+
+$$
+\log p(y_i \mid \theta_s)
+=
+\log \mathrm{Beta}(y_i \mid a_s, b_s)
+$$
+
+```{r}
+
+library(coda)
+library(loo)
+
+# Load the saved fitted models from 02_Jags_models.
+
+single_fit_file <- "Output/saved_models/single_beta_fit.rds"
+mixture_fit_file <- "Output/saved_models/beta_mixtures_fits.rds"
+
+if (!file.exists(single_fit_file)) {
+  stop("Missing single Beta fit. Please run 02_Jags_models.rmd first.")
+}
+
+if (!file.exists(mixture_fit_file)) {
+  stop("Missing Beta mixture fits. Please run 02_Jags_models.rmd first.")
+}
+
+single_fit <- readRDS(single_fit_file)
+mixture_fits <- readRDS(mixture_fit_file)
+
+# Convert an MCMC object into a posterior sample matrix.
+get_sample_matrix <- function(fit) {
+  samples <- as.matrix(fit)
+
+  if (is.null(colnames(samples))) {
+    stop("The fitted model does not have named posterior columns.")
+  }
+
+  samples
+}
+
+# Extract one indexed column, for example pi[1], a[2], or phi[3].
+extract_indexed_column <- function(samples, parameter, h) {
+  column_name <- paste0(parameter, "[", h, "]")
+
+  if (!column_name %in% colnames(samples)) {
+    return(NULL)
+  }
+
+  samples[, column_name]
+}
+
+# Extract posterior samples for the single Beta model.
+extract_single_beta_samples <- function(fit) {
+  samples <- get_sample_matrix(fit)
+
+    a <- samples[, "a"]
+    b <- samples[, "b"]
+  
+  list(samples = samples, a = a, b = b)
+}
+
+# Compute the S x N log-likelihood matrix for the single Beta model.
+compute_loglik_single_beta <- function(y, single_samples) {
+  print("Computing Log likelihood matrix for H = 1")
+  vapply(
+    y,
+    function(y_i) {
+      dbeta(y_i, single_samples$a, single_samples$b, log = TRUE)
+    },
+    numeric(length(single_samples$a))
+  )
+}
+```
+
+For a Beta mixture model with \(H\) components:
+
+$$
+p(y_i \mid \theta_s)
+=
+\sum_{h=1}^{H}
+\pi_{s,h}
+\mathrm{Beta}(y_i \mid a_{s,h}, b_{s,h})
+$$
+
+The log-likelihood is:
+
+$$
+\log p(y_i \mid \theta_s)
+=
+\log
+\sum_{h=1}^{H}
+\pi_{s,h}
+\mathrm{Beta}(y_i \mid a_{s,h}, b_{s,h})
+$$
+
+```
+
+The mixture likelihood must sum over all components:
+
+$$
+\sum_{h=1}^{H}
+\pi_{s,h}
+\mathrm{Beta}(y_i \mid a_{s,h}, b_{s,h})
+$$
+
+It must not condition on sampled latent labels \(z_i\).
+
+```{r}
+
+# Compute the S x N log-likelihood matrix for a mixture model.
+compute_loglik_mixture <- function(y, mixture_samples) {
+
+  # Number of posterior draws
+  S <- nrow(mixture_samples$pi)
+
+  # Number of mixture components
+  H <- ncol(mixture_samples$pi)
+
+  # Number of observations
+  N <- length(y)
+
+  # Empty S x N log-likelihood matrix
+  log_lik <- matrix(
+    NA_real_,
+    nrow = S,
+    ncol = N
+  )
+
+  # Go through each observation
+  for (i in seq_along(y)) {
+
+    # Go through each posterior draw
+    for (s in 1:S) {
+
+      # Step 1:
+      # Evaluate y[i] under every Beta component
+      component_densities <- dbeta(
+        y[i],
+        shape1 = mixture_samples$a[s, ],
+        shape2 = mixture_samples$b[s, ]
+      )
+
+      # Step 2:
+      # Multiply each component density by its mixture weight
+      weighted_densities <-
+        mixture_samples$pi[s, ] * component_densities
+
+      # Step 3:
+      # Sum over all H components to get the full mixture density
+      mixture_density <- sum(weighted_densities)
+
+      # Step 4:
+      # Take the log and save it
+      log_lik[s, i] <- log(mixture_density)
+    }
+  }
+
+  return(log_lik)
+}
+```
+
+WAIC is based on the expected log pointwise predictive density:
+
+$$
+\mathrm{elpd}_{\mathrm{WAIC}}
+=
+\mathrm{lppd}
+-
+p_{\mathrm{WAIC}}
+$$
+
+and:
+
+$$
+\mathrm{WAIC}
+=
+-2 \times \mathrm{elpd}_{\mathrm{WAIC}}
+$$
+
+Here, WAIC is computed using the `loo` package.
+
+```{r}
+# Compute log-likelihood matrices for H = 1, 2, 3, 4, 5.
+
+log_lik_list <- list()
+mixture_samples_list <- list()
+
+single_samples <- extract_single_beta_samples(single_fit)
+log_lik_list[["1"]] <- compute_loglik_single_beta(y, single_samples)
+
+for (H in 2:5) {
+  cat("Computing Log likelihood matrix for H = ", H, "\n")
+  fit_H <- get_mixture_fit(mixture_fits, H)
+  mixture_samples_H <- extract_mixture_samples(fit_H, H)
+
+  mixture_samples_list[[as.character(H)]] <- mixture_samples_H
+  log_lik_list[[as.character(H)]] <- compute_loglik_mixture(y, mixture_samples_H)
+}
+```
+
+For each model \(H\), we compute:
+
+$$
+\mathrm{WAIC}_H
+$$
+
+Then we compare all models using:
+
+$$
+\Delta \mathrm{WAIC}_H
+=
+\mathrm{WAIC}_H
+-
+\min_H \mathrm{WAIC}_H
+$$
+
+```{r}
+# Compute WAIC for each model using loo::waic().
+waic_rows <- list()
+
+for (H in 1:5) {
+  log_lik <- log_lik_list[[as.character(H)]]
+
+  waic_object <- loo::waic(log_lik)
+
+  elpd_waic <- waic_object$estimates["elpd_waic", "Estimate"]
+  p_waic <- waic_object$estimates["p_waic", "Estimate"]
+  WAIC <- waic_object$estimates["waic", "Estimate"]
+
+  lppd <- elpd_waic + p_waic
+
+  model_name <- if (H == 1) {
+    "single_beta"
+  } else {
+    paste0("beta_mixture_H = ", H)
+  }
+
+  waic_rows[[H]] <- data.frame(
+    H = H,
+    model = model_name,
+    lppd = lppd,
+    p_waic = p_waic,
+    elpd_waic = elpd_waic,
+    WAIC = WAIC
+  )
+}
+
+waic_table <- do.call(rbind, waic_rows)
+
+waic_table$delta_WAIC <- waic_table$WAIC - min(waic_table$WAIC)
+
+waic_table <- waic_table[order(waic_table$WAIC), ]
+rownames(waic_table) <- NULL
+
+waic_table
+```
+
+The best model is selected by:
+
+$$
+H_{\mathrm{best}}
+=
+\arg\min_H \mathrm{WAIC}_H
+$$
+
+```{r}
+# Save WAIC comparison plot.
+waic_plot <- waic_table[order(waic_table$H), ]
+plot(
+  waic_plot$H,
+  waic_plot$WAIC,
+  type = "b",
+  pch = 19,
+  lwd = 2,
+  col = "steelblue",
+  main = "Model Comparison Using WAIC",
+  xlab = "Number of mixture components (H)",
+  ylab = "WAIC",
+  xaxt = "n"
+)
+
+axis(1, at = waic_plot$H)
+
+best_index <- which.min(waic_plot$WAIC)
+
+points(
+  waic_plot$H[best_index],
+  waic_plot$WAIC[best_index],
+  pch = 19,
+  col = "firebrick",
+  cex = 1.5
+)
+
+# Select the model with the smallest WAIC.
+selected_H <- waic_table$H[1]
+selected_model <- waic_table$model[1]
+
+selected_model_table <- data.frame(
+  H = selected_H,
+  model = selected_model,
+  WAIC = waic_table$WAIC[1]
+)
+
+save_pdf(
+  "waic_comparison",
+  width = 7,
+  height = 5
+)
+
+selected_model_table
+```
+
+Are the 4 components genuinely distinct?
+Check the posterior weights (pi) and means (mu) of each component.
+
+```{r}
+sel <- mixture_samples_list[[as.character(selected_H)]]
+
+# All component means from all draws, pooled together
+all_mu <- as.vector(sel$a / (sel$a + sel$b))
+hist(all_mu, breaks = 50, col = "steelblue", border = "white",
+     xlab = "Component mean (mu)", main = "Posterior of component means (all components pooled)")
+
+save_pdf("Posterior of component means (all components pooled")
+```
+
+H is the MAXIMUM number of components the model may use, but the
+model does not have to fill all of them: some components can end up
+empty (no observation allocated to them). At each MCMC iteration we
+count how many distinct values appear in the allocation vector z,
+i.e. how many components are actually occupied. The posterior
+distribution of this count tells us how many regimes the model
+really uses, complementing the WAIC selection.
+
+```{r}
+H_values <- 2:5
+
+# For each H, get the frequency table of occupied-component counts
+occ_by_H <- lapply(H_values, function(H) {
+  m <- as.matrix(get_mixture_fit(mixture_fits, H))
+  z_cols <- grep("^z\\[", colnames(m))
+  z_samples <- m[, z_cols, drop = FALSE]
+
+  # occupied components per iteration
+  n_occ <- apply(z_samples, 1, function(z_row) length(unique(z_row)))
+
+  # frequencies over the range 1..H
+  table(factor(n_occ, levels = 1:H))
+})
+names(occ_by_H) <- paste0("H_", H_values)
+
+# Posterior mode of occupied components for each H
+modes <- sapply(occ_by_H, function(tb) as.integer(names(which.max(tb))))
+summary_occ <- data.frame(
+  H_max          = H_values,
+  occupied_mode  = modes
+)
+print(summary_occ)
+```
+The model always fills all available components (the mode equals H for every H), so the occupancy count alone does not discriminate between models. The choice of H = 4 rests on WAIC, which penalises the redundant complexity of H = 5.
+
+For the selected single Beta model, the posterior predictive density is:
+
+$$
+\hat f(x)
+=
+\frac{1}{S}
+\sum_{s=1}^{S}
+\mathrm{Beta}(x \mid a_s, b_s)
+$$
+
+For the selected mixture model, it is:
+
+$$
+\hat f(x)
+=
+\frac{1}{S}
+\sum_{s=1}^{S}
+\sum_{h=1}^{H}
+\pi_{s,h}
+\mathrm{Beta}(x \mid a_{s,h}, b_{s,h})
+$$
+
+```{r}
+# Compute posterior predictive density on a grid.
+x_grid <- seq(0.001, 0.999, length.out = 500)
+
+posterior_predictive_single <- function(x_grid, single_samples) {
+  density_matrix <- vapply(
+    x_grid,
+    function(x) {
+      dbeta(x, single_samples$a, single_samples$b)
+    },
+    numeric(length(single_samples$a))
+  )
+
+  colMeans(density_matrix)
+}
+
+posterior_predictive_mixture <- function(x_grid, mixture_samples) {
+  S <- nrow(mixture_samples$pi)
+  H <- ncol(mixture_samples$pi)
+
+  f_hat <- numeric(length(x_grid))
+
+  for (j in seq_along(x_grid)) {
+    density_s <- numeric(S)
+
+    for (h in 1:H) {
+      density_s <- density_s +
+        mixture_samples$pi[, h] *
+        dbeta(
+          x_grid[j],
+          mixture_samples$a[, h],
+          mixture_samples$b[, h]
+        )
+    }
+
+    f_hat[j] <- mean(density_s)
+  }
+
+  f_hat
+}
+
+if (selected_H == 1) {
+  f_hat <- posterior_predictive_single(x_grid, single_samples)
+} else {
+  selected_samples <- mixture_samples_list[[as.character(selected_H)]]
+  f_hat <- posterior_predictive_mixture(x_grid, selected_samples)
+}
+```
+
+The posterior predictive density approximates:
+
+$$
+p(y_{\mathrm{new}} \mid y)
+=
+\int
+p(y_{\mathrm{new}} \mid \theta)
+p(\theta \mid y)
+\, d\theta
+$$
+
+```{r}
+# Plot empirical histogram, empirical kernel density,
+# and posterior predictive density.
+hist(
+  y,
+  breaks = 30,
+  freq = FALSE,
+  col = "gray85",
+  border = "white",
+  main = paste0("Posterior Predictive Density, Selected H = ", selected_H),
+  xlab = "Load factor",
+  ylab = "Density"
+)
+
+lines(
+  density(y),
+  col = "gray35",
+  lwd = 2,
+  lty = 2
+)
+
+lines(
+  x_grid,
+  f_hat,
+  col = "firebrick",
+  lwd = 3
+)
+
+legend(
+  "topleft",
+  legend = c("Empirical kernel density", "Posterior predictive density"),
+  col = c("gray35", "firebrick"),
+  lwd = c(2, 3),
+  lty = c(2, 1),
+  bty = "n"
+)
+```
+
+The final table and figure are saved to:
+
+$$
+\texttt{Output/tables/waic_table.csv}
+$$
+
+$$
+\texttt{Output/tables/selected_model.csv}
+$$
+
+$$
+\texttt{Output/figures/posterior_predictive_density_selected_model.pdf}
+$$
+
+```{r}
+# Make sure output directories exist before saving.
+dir.create("Output/tables", recursive = TRUE, showWarnings = FALSE)
+
+# Save the WAIC comparison table.
+write.csv(
+  waic_table,
+  "Output/tables/waic_table.csv",
+  row.names = FALSE
+)
+
+# Save the selected model.
+write.csv(
+  selected_model_table,
+  "Output/tables/selected_model.csv",
+  row.names = FALSE
+)
+
+# Save the posterior predictive density plot as PDF.
+# This uses the save_pdf() function from Scripts/functions.R.
+
+hist(
+  y,
+  breaks = 30,
+  freq = FALSE,
+  col = "gray85",
+  border = "white",
+  main = paste0("Posterior Predictive Density, Selected H = ", selected_H),
+  xlab = "Load factor",
+  ylab = "Density"
+)
+
+lines(
+  density(y),
+  col = "gray35",
+  lwd = 2,
+  lty = 2
+)
+
+lines(
+  x_grid,
+  f_hat,
+  col = "firebrick",
+  lwd = 3
+)
+
+legend(
+  "topleft",
+  legend = c("Empirical kernel density", "Posterior predictive density"),
+  col = c("gray35", "firebrick"),
+  lwd = c(2, 3),
+  lty = c(2, 1),
+  bty = "n"
+)
+
+save_pdf(
+  "posterior_predictive_density_selected_model",
+  width = 7,
+  height = 5
+)
+
+# posterior predictive density plot for H = 3,
+# in the same style as the selected model, for visual comparison.
+samples_H3 <- mixture_samples_list[["3"]]
+f_hat_H3 <- posterior_predictive_mixture(x_grid, samples_H3)
+
+hist(
+  y,
+  breaks = 30,
+  freq = FALSE,
+  col = "gray85",
+  border = "white",
+  main = "Posterior Predictive Density, H = 3",
+  xlab = "Load factor",
+  ylab = "Density"
+)
+
+lines(
+  density(y),
+  col = "gray35",
+  lwd = 2,
+  lty = 2
+)
+
+lines(
+  x_grid,
+  f_hat_H3,
+  col = "firebrick",
+  lwd = 3
+)
+
+legend(
+  "topleft",
+  legend = c("Empirical kernel density", "Posterior predictive density"),
+  col = c("gray35", "firebrick"),
+  lwd = c(2, 3),
+  lty = c(2, 1),
+  bty = "n"
+)
+
+save_pdf(
+  "posterior_predictive_density_H3",
+  width = 7,
+  height = 5
+)
+```
+
+The selected model is reported as:
+
+$$
+H_{\mathrm{best}}
+$$
+
+```{r}
+# Print final results.
+print(waic_table)
+
+cat("\nSelected H:", selected_H, "\n")
+cat("Selected model:", selected_model, "\n")
+
+cat("\nSaved files:\n")
+cat("Output/figures/waic_comparison.pdf\n")
+cat("Output/tables/waic_table.csv\n")
+cat("Output/tables/selected_model.csv\n")
+cat("Output/figures/posterior_predictive_density_selected_model.pdf\n")
+```

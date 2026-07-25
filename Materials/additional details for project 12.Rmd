@@ -1,0 +1,81 @@
+---
+title: "additional details for project 12"
+output: html_document
+---
+
+
+*Modelling note.* The response variable now has $H$ levels, so
+this is a **multinomial (multi-class) logistic regression**, a
+natural generalisation of the binomial logit you saw in the lab
+(lab 4 §3) to more than two categories. The basic idea is to keep
+one component as the *reference category* — say $h = 1$ — and to
+model the log-odds of every other component against it as a
+function of the covariate. `hour` is a cyclic
+variable so you should encode `hour`
+through a **Fourier basis** of period $24$,
+$$
+s_{ik} = \sin\!\left(\frac{2\pi k\,\mathrm{hour}_i}{24}\right), \qquad
+c_{ik} = \cos\!\left(\frac{2\pi k\,\mathrm{hour}_i}{24}\right),
+\qquad k = 1, \dots, K,
+$$
+and to use these $2K$ basis functions as covariates. A small number
+of harmonics is enough (try with small $K$ and choose by model selection).
+The log-odds of class $h$ against the reference become
+$$
+\log\frac{P(z_i = h)}{P(z_i = 1)} = \beta_{0,h} +
+\sum_{k=1}^{K}\bigl(\alpha_{k,h}\,s_{ik} + \gamma_{k,h}\,c_{ik}\bigr),
+\qquad h = 2, \dots, H,
+$$
+with all reference-class coefficients set to zero. The
+probabilities are recovered with the **softmax** transform
+$$
+P(z_i = h) = \frac{\exp(\eta_{i,h})}{\sum_{j = 1}^{H} \exp(\eta_{i,j})}, \qquad
+\eta_{i,h} = \beta_{0,h} +
+\sum_{k=1}^{K}\bigl(\alpha_{k,h}\,s_{ik} + \gamma_{k,h}\,c_{ik}\bigr),
+$$
+which automatically gives $\sum_h P(z_i = h) = 1$. By construction
+the predicted probabilities are *periodic* in `hour` with period
+$24$, exactly as the empirical curves of point 3 should be.
+
+In JAGS this is one extra line compared to the binomial logit: the
+response is a `dcat(p[i, 1:H])` (the same categorical distribution
+that the mixture-model lab already uses for the latent allocation),
+and the probability vector `p[i, ]` is obtained from the softmax of
+the Fourier-based linear predictors. Pre-compute the sine and
+cosine matrices in R and pass them in as data. A minimal skeleton
+with $K = 2$ harmonics:
+
+```
+model {
+ for (i in 1:n) {
+   z[i] ~ dcat(p[i, 1:H])
+   for (h in 1:H) {
+     eta[i, h] <- beta0[h]
+                 + alpha[1, h] * S[i, 1] + gamma[1, h] * C[i, 1]
+                 + alpha[2, h] * S[i, 2] + gamma[2, h] * C[i, 2]
+     expEta[i, h] <- exp(eta[i, h])
+     p[i, h] <- expEta[i, h] / sum(expEta[i, 1:H])
+   }
+ }
+ # Reference class: fix all coefficients to zero
+ beta0[1] <- 0
+ for (k in 1:2) { alpha[k, 1] <- 0;  gamma[k, 1] <- 0 }
+ # Vague priors on the remaining H-1 sets of coefficients
+ for (h in 2:H) {
+   beta0[h] ~ dnorm(0, 0.01)
+   for (k in 1:2) {
+     alpha[k, h] ~ dnorm(0, 0.01)
+     gamma[k, h] ~ dnorm(0, 0.01)
+   }
+ }
+}
+```
+
+where the data passed to JAGS include the $n \times K$ matrices
+`S[i, k] = sin(2*pi*k*hour[i]/24)` and
+`C[i, k] = cos(2*pi*k*hour[i]/24)`.
+
+Evaluate the posterior mean of `p[i, h]` on a grid of `hour` values
+from $0$ to $23$ (computing the corresponding sine and cosine
+columns) to draw the three predicted probability curves and
+compare them with the empirical fractions you plotted in point 3.

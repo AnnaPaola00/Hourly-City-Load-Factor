@@ -1,0 +1,354 @@
+---
+title: "Component interpretation and classification by hour"
+output:
+  html_document:
+    df_print: paged
+    mathjax: default
+editor_options:
+  markdown:
+    wrap: 72
+---
+
+This notebook RELOADS the selected model and its component assignments
+from output/saved_models/, computes the MAP component for each
+observation, the empirical component fractions by hour, the Fourier
+features of hour, and fits the multinomial logistic classification.
+Finally it compares the two component-by-hour plots.
+
+```{r setup, include=FALSE}
+# Setting project root as working directory (so "Data/..." paths work)
+if (requireNamespace("rstudioapi", quietly = TRUE) && rstudioapi::isAvailable()) {
+  knitr::opts_knit$set(root.dir = rstudioapi::getActiveProject())
+}
+```
+
+```{r}
+library(rjags)
+library(coda)
+```
+
+```{r}
+# Load shared functions and dataset
+source("Scripts/functions.R")
+lf <- load_load_factor()
+dim(lf)   # expected: 2000 rows, 3 columns
+
+mixture_fit_file <- "Output/saved_models/beta_mixtures_fits.rds"
+best_h <- 4
+```
+
+```{r}
+# calculate posterior responsibilities for each observation
+posterior_resp <- function(mixture_samples, y) {
+  pi_mat <- mixture_samples$pi
+  a_mat <- mixture_samples$a
+  b_mat <- mixture_samples$b
+
+  S <- nrow(pi_mat)
+  H <- ncol(pi_mat)
+  N <- length(y)
+
+  resp_sum <- matrix(0, nrow = N, ncol = H)
+
+  for (s in seq_len(S)) {
+    dens <- sapply(seq_len(H), function(h) {
+      pi_mat[s, h] * dbeta(y, a_mat[s, h], b_mat[s, h])
+    })
+
+    if (is.null(dim(dens))) {
+      dens <- matrix(dens, ncol = H)
+    }
+
+    resp_sum <- resp_sum + dens / rowSums(dens)
+  }
+
+  resp_avg <- resp_sum / S
+  colnames(resp_avg) <- paste0("cluster_", 1:H)
+  resp_avg
+}
+```
+
+Load the selected model
+
+```{r}
+mixture_fits <- readRDS(mixture_fit_file)
+best_fit <- get_mixture_fit(mixture_fits, best_h)
+best_mixture_samples <- extract_mixture_samples(best_fit, best_h)
+```
+
+Now, compute responsabilities for each entry of the best model...
+
+```{r}
+y <- lf$load_factor
+
+resp_entries <- posterior_resp(best_mixture_samples, y)
+```
+
+... and select the MAP component for each observation
+
+```{r}
+z_hat <- max.col(resp_entries)
+hours_data <- lf$hour
+
+# all hours in a day
+hour_grid <- 0:23
+
+hour_cluster_counts <- table(hours_data, factor(z_hat, levels = 1:best_h))
+
+# Normalize each row (hour) to sum to 1 -> conditional fraction given hour
+hour_cluster_frac <- prop.table(hour_cluster_counts, margin = 1)
+```
+
+First analysis of matrix:
+
+```{r}
+frac_table <- as.data.frame.matrix(round(hour_cluster_frac, 3))
+colnames(frac_table) <- paste0("cluster ", 1:best_h)
+frac_table <- cbind(hour = hour_grid, frac_table)
+
+knitr::kable(
+  frac_table,
+  caption = "MAP Empirical fraction of observations in each component, by hour.",
+  row.names = FALSE
+)
+```
+
+Barplot of the clusters for hours:
+
+```{r}
+# barplot() stacks by column of the input matrix, so transpose:
+# rows = cluster, columns = hour
+frac_transpose <- t(hour_cluster_frac)
+cluster_colors <- hcl.colors(best_h, palette = "Zissou 1")
+
+par(mar = c(5, 4, 4, 7))  # extra right margin (default is ~2)
+
+barplot(
+  frac_transpose,
+  col        = cluster_colors,
+  border     = "white",
+  names.arg  = hour_grid,
+  xlab       = "Hour of the day",
+  ylab       = "Fraction of observations",
+  main       = paste0("Empirical cluster composition by hour (H = ", best_h, ")")
+)
+
+par(xpd = TRUE)  # allow drawing outside the plot region
+legend(
+  x = par("usr")[2] * 1.02,   # just past the right edge of the plot
+  y = par("usr")[4],
+  legend = paste("Cluster", 1:best_h),
+  fill = cluster_colors,
+  border = "white",
+  bty = "n"
+)
+par(xpd = FALSE)
+
+save_pdf("cluster_fraction_by_hour")
+```
+
+------------------------------------------------------------------------
+
+### Fourier Analysis of hour
+
+
+
+```{r}
+fourier_multinomial_str <- "model {
+ for (i in 1:n) {
+   z[i] ~ dcat(p[i, 1:H])
+   for (h in 1:H) {
+     eta[i, h] <- beta0[h] + inprod(alpha[, h], S[i, ]) 
+                    + inprod(gamma[, h], C[i, ])
+     expEta[i, h] <- exp(eta[i, h])
+     p[i, h] <- expEta[i, h] / sum(expEta[i, 1:H])
+   }
+ }
+ # Reference class (in this case the first cluster): all coefficients to zero
+ beta0[1] <- 0
+ for (k in 1:chosen_k) { alpha[k, 1] <- 0;  gamma[k, 1] <- 0 }
+
+ for (h in 2:H) {
+  beta0[h] ~ dt(0, 1/2.5^2, 7)
+  for (k in 1:chosen_k) {
+    alpha[k,h] ~ dt(0, 1/2.5^2, 7)
+    gamma[k,h] ~ dt(0, 1/2.5^2, 7)
+  }
+}
+}"
+```
+
+Setup model parameters for JAGS:
+
+```{r}
+n.iter = 5000
+n.chains = 3
+burn = 1500
+```
+
+Start MCMC
+
+```{r}
+fit_hour_model <- function(K, H, hour_data, z_hat) {
+  # Construct the matrices of sine and cosine, for various set of K
+  S <- sapply(1:K, function(k) sin(2*pi*k*hour_data/24))
+  C <- sapply(1:K, function(k) cos(2*pi*k*hour_data/24))
+
+  model_data <- list(z = z_hat, n = length(z_hat), H = H, chosen_k = K, S = S, C = C)
+
+  m <- jags.model(textConnection(fourier_multinomial_str), data = model_data, n.chains = n.chains)
+  # Model burn-in phase
+  update(m, n.iter = burn)
+  
+  # Sampling from the posterior
+  samps <- coda.samples(m, variable.names = c("beta0","alpha","gamma"), n.iter = n.iter)
+
+  # DIC
+  dic <- dic.samples(m, n.iter = 3000)
+  list(samps = samps, 
+       dic = sum(dic$deviance) + sum(dic$penalty))
+}
+```
+
+Apply the model to some K values
+```{r}
+k_values = c(1,2,3,4,5)
+results_K <- lapply(k_values, function(K) fit_hour_model(K, best_h, hours_data, z_hat))
+```
+
+```{r}
+# save models
+saveRDS(results_K, file = "Output/saved_models/fourier_multinomial_all_K.rds")
+```
+
+Compute model selection via DIC
+```{r}
+dic_by_K  <- sapply(results_K, function(r) r$dic)
+dic_df <- data.frame(k_values, DIC = dic_by_K)
+
+dic_df
+
+# DIC plot
+plot(dic_df$k_values, dic_df$DIC, type = "b", pch = 19, col = "darkblue",
+     xlab = "Fourier Order (K)", ylab = "DIC",
+     main = "Model selection via DIC")
+
+# Execute custom save function immediately after the plot command
+save_pdf("dic_model_selection", width = 7, height = 5)
+```
+
+And choose the best model: DIC curve decreases fast toward 3, and slower to higher values. K=3 was the choice to keep the model simple, yet descriptive enough.
+
+```{r}
+best_K <- 3
+raw_samples <- results_K[[best_K]]$samps
+samples <- as.matrix(raw_samples)
+summary(raw_samples)
+```
+
+---
+
+Model diagnostic
+
+```{r}
+# Define a multi-row layout for the PDF (e.g., 2 rows, 2 columns)
+
+# Names of the deterministic reference-category nodes (fixed at 0, never sampled)
+fixed_nodes <- c("beta0[1]",
+                  paste0("alpha[", 1:best_K, ",1]"),
+                  paste0("gamma[", 1:best_K, ",1]"))
+
+free_pars <- setdiff(colnames(raw_samples[[1]]), fixed_nodes)
+
+pdf("Output/figures/autocorr_multinomial.pdf", width = 8, height = 6)
+par(mfrow = c(2, 2))
+
+# Iterate strictly through the free parameters to avoid margin errors
+for (v in free_pars) {
+  # Subsetting preserves the mcmc.list structure required by coda
+  autocorr.plot(raw_samples[, v, drop = FALSE], main = v, lag.max = 200)
+}
+
+dev.off()
+```
+
+
+```{r}
+samples_free <- raw_samples[, free_pars]
+
+gelman.diag(samples_free)
+```
+
+```{r}
+# Extract all parameter names from the MCMC object
+vars <- varnames(raw_samples)
+
+pdf("Output/figures/traceplots_multinomial.pdf", width = 7, height = 5)
+for (v in vars) {
+  plot(raw_samples[, v], main = v)
+}
+dev.off()
+```
+
+
+```{r}
+predict_cluster_prob <- function(mat_cls, hour_grid, K, H) {
+  T <- nrow(mat_cls)
+  G <- length(hour_grid)
+
+  S_g <- as.matrix(sapply(1:K, function(k) sin(2 * pi * k * hour_grid / 24)))
+  C_g <- as.matrix(sapply(1:K, function(k) cos(2 * pi * k * hour_grid / 24)))
+
+  prob_sum <- matrix(0, G, H)
+  for (t in 1:T) {
+    # initialize matrix of predicted clusters
+    eta <- matrix(0, G, H)
+    # starting from 2, to leave the base predictor out
+    for (h in 2:H) {
+      a_h <- sapply(1:K, function(k) mat_cls[t, paste0("alpha[", k, ",", h, "]")])
+      g_h <- sapply(1:K, function(k) mat_cls[t, paste0("gamma[", k, ",", h, "]")])
+      b0  <- mat_cls[t, paste0("beta0[", h, "]")]
+      eta[, h] <- b0 + S_g %*% a_h + C_g %*% g_h
+    }
+    expEta <- exp(eta)
+    prob_sum <- prob_sum + expEta / rowSums(expEta)
+  }
+  prob_avg <- prob_sum / T
+  colnames(prob_avg) <- paste0("cluster_", 1:H)
+  prob_avg
+}
+```
+
+Predict cluster on hours
+
+```{r}
+samples_mat <- as.matrix(samples)
+
+pred_prob <- predict_cluster_prob(samples_mat, hour_grid = hour_grid, K = best_K, H = best_h)
+```
+
+Comparison with empirical fractions
+
+```{r}
+# 3-panel layout: plot | plot | legend column
+layout(matrix(c(1, 2, 3), nrow = 1), widths = c(4, 4, 1.2))
+
+par(mar = c(4, 4, 3, 1))  # standard margins for the two plots
+
+# Left: empirical fractions (task 3), no legend here
+barplot(frac_transpose, col = cluster_colors, border = "white", names.arg = hour_grid,
+        xlab = "Hour", ylab = "Fraction", main = "Empirical fractions by hour (task 3)")
+
+# Right: model-predicted (task 4), no legend here
+barplot(t(pred_prob), col = cluster_colors, border = "white", names.arg = hour_grid,
+        xlab = "Hour", ylab = "Predicted probability",
+        main = paste0("Multinomial logit fit (K = ", best_K, ")"))
+
+# Third panel: just the shared legend
+par(mar = c(4, 0, 3, 0))
+plot.new()
+legend("center", legend = paste("Cluster", 1:best_h), fill = cluster_colors,
+       border = "white", bty = "n", cex = 1)
+
+save_pdf("empirical_vs_predicted_by_hour")
+```

@@ -1,0 +1,313 @@
+---
+title: "Bayesian models: single Beta and Beta mixture (fitting)"
+output:
+  html_document:
+    df_print: paged
+    mathjax: default
+editor_options:
+  markdown:
+    wrap: 72
+---
+This notebook DEFINES and FITS the models (single Beta + mixture H = 1..5), then SAVES the fitted objects to output/saved_models/, so the later notebooks can reload them without refitting.
+
+```{r setup, include=FALSE}
+# Setting project root as working directory (so "Data/..." paths work)
+if (requireNamespace("rstudioapi", quietly = TRUE) && rstudioapi::isAvailable()) {
+  knitr::opts_knit$set(root.dir = rstudioapi::getActiveProject())
+}
+```
+
+```{r}
+library(rjags)
+library(coda)
+```
+
+```{r}
+# Load shared functions and dataset
+source("Scripts/functions.R")
+lf <- load_load_factor()
+dim(lf)   # expected: 2000 rows, 3 columns
+```
+
+
+
+Model 1: Single Beta model
+```{r}
+beta_model_string <- "
+model {
+  # Likelihood
+  for (i in 1:N) {
+    y[i] ~ dbeta(a, b)
+  }
+  
+  # Prior Distribution
+  a ~ dgamma(0.1, 0.1)
+  b ~ dgamma(0.1, 0.1)
+  
+  # Calculated parameters for monitoring (if needed)
+  mu <- a / (a + b)
+  phi <- a + b
+}
+"
+```
+
+
+Data preparation and initialization for JAGS.
+I create a list of data to pass to JAGS and define reasonable initial values for the MCMC chains
+```{r}
+# Data list for JAGS
+jags_data <- list(
+  y = lf$load_factor,
+  N = nrow(lf)
+)
+
+# # Initial values for 2 separated chains
+# inits <- list(
+#   list(a = 3, b = 1),
+#   list(a = 35, b = 15)
+# )
+
+# Inizializzazioni per il modello Beta Singolo (3 catene)
+inits <- list(
+  list(a = 1.5, b = 4.5),  # Catena 1: asimmetria a sinistra (valori bassi)
+  list(a = 15,  b = 5),    # Catena 2: asimmetria a destra (valori alti)
+  list(a = 5,   b = 5)     # Catena 3: perfettamente simmetrica al centro
+)
+
+# Parameters to monitor (keeping track of a, b and calculated mu, phi)
+parameters <- c("a", "b", "mu", "phi")
+```
+
+
+Compilation and Execution of MCMC.
+I initialize the model, execute a burn-in phase and then sample the real chains.
+```{r}
+# 1. Model initialization
+jags_model <- jags.model(
+  textConnection(beta_model_string),
+  data = jags_data,
+  inits = inits,
+  n.chains = 3,
+  n.adapt = 2000,   
+  quiet = TRUE
+)
+
+# 2. Burn-in (Adaption for initial convergence)
+update(jags_model, n.iter = 5000)
+
+# 3. Effective sampling
+samps <- coda.samples(
+  model = jags_model,
+  variable.names = parameters,
+  n.iter = 10000, #5000
+  thin = 5
+)
+```
+Inspection of results: 
+posterior estimates obtained for the parameters
+```{r}
+summary(samps)
+```
+1. Mu estimation (LF mean): 
+  - The posterior mean mu is approximately 0,74 (with a Credibility Interval of 95% between 0.7317 and 0.7486).
+  - This means that, if we consider the city without any time-division, the overall average load factor stands at around 74% of the peak load.
+  
+2. Phi estimation (Precision):
+  - The estimated precision is very low (approximately 4.2).
+  - Such a low precision indicates a very high degree of variability (heterogeneity) in the data. The overall Beta distribution is very "spread out" and flat, confirming that the data are not concentrated around a single stable mean value but vary significantly depending on whether it is night, day or evening.
+  
+
+
+
+```{r}
+# plot(samps)
+plot(samps[, "mu"])
+save_pdf("mu_single_beta")
+```
+```{r}
+plot(samps[, "phi"])
+save_pdf("phi_single_beta")
+```
+
+Saving the model
+```{r}
+if(!dir.exists("Output/saved_models/")) {
+  dir.create("Output/saved_models/", recursive = TRUE)
+}
+
+saveRDS(samps, file = "Output/saved_models/single_beta_fit.rds")
+```
+
+Model 2: Beta Mixture Model (H =1...5)
+Given that the exploratory analysis clearly shows electricity consumption changing drastically between night, day, and evening, a single Beta distribution is insufficient (as evidenced by the very low $\phi$ precision). We must create a mixture of $H$ Beta components (with $H$ ranging from 1 to 5) to capture the data's multimodality.
+
+```{r mixture_model_string}
+# To ensure the identifiability of the components, we apply the `sort()` construct to the means `mu`.
+
+mixture_model_string <- "
+model {
+  # Likelihood
+  for (i in 1:N) {
+    y[i] ~ dbeta(a[z[i]], b[z[i]])
+    z[i] ~ dcat(pi[])
+  }
+  
+# Priors directly on shape parameters of each component
+  for (h in 1:H) {
+    a[h] ~ dgamma(0.1, 0.1)
+    b[h] ~ dgamma(0.1, 0.1)
+    
+    # Calculated parameters for posterior analysis
+    mu[h] <- a[h] / (a[h] + b[h])
+    phi[h] <- a[h] + b[h]
+  }
+  
+# Prior for the weights of the mixture (vague Dirichlet)
+  pi ~ ddirch(alpha[])
+}
+"
+```
+
+Fitting of the Mixture Models for H from 1 to 5
+I execute a cycle to fit the models with a growing number of components. 
+I save the output of each model in a list and calculate the DIC (Deviance Information Criterion) for a later comparison.
+Since the mixture model with H=1 is statistically equivalent to the Single Beta model fitted before, the counting in the for loop starts from 2.
+
+```{r}
+# List in which to save the MCMC samples for each model
+mixture_fits <- list()
+# Vector to store the DIC of each model
+dic_values <- numeric(5)
+
+# Prepare the parameters to be monitored ('z' included to keep track of the allocations)
+mix_parameters <- c("pi", "mu", "phi", "a", "b", "z")
+
+for (H in 2:5) {
+  cat("\n--- Fitting of Beta Mixture Model with H =", H, "components ---\n")
+  
+  # Specific data for the current model
+  mix_data <- list(
+    y = lf$load_factor,
+    N = nrow(lf),
+    H = H,
+    alpha = rep(1, H) # Dirichlet parameter (vector of 1 of length H)
+  )
+  
+#   # Creiamo un'allocazione iniziale deterministica per z basata sui quantili dei dati reali
+#   # Questo aiuta enormemente JAGS ad evitare che le catene si blocchino all'inizio!
+#   z_init_1 <- as.numeric(cut(lf$load_factor, breaks = quantile(lf$load_factor, probs = seq(0, 1, length.out = H + 1)), include.lowest = TRUE))
+#   # Per la seconda catena, possiamo dare un'allocazione leggermente sfalsata o speculare
+#   z_init_2 <- rep(1:H, length.out = nrow(lf))
+# 
+# # Initial values targetting 'a' and 'b' directly
+#   mix_inits <- list(
+#     list(a = seq(4, 16, length.out = H), b = seq(16, 4, length.out = H), z = z_init_1),
+#     list(a = seq(8, 32, length.out = H), b = seq(32, 8, length.out = H), z = z_init_2)
+#   )
+  
+# ----------------------------------------------------------------------------
+  # 1. Assegnazione iniziale di z per le 3 catene (evita stalli in JAGS)
+  # ----------------------------------------------------------------------------
+  
+  # Catena 1: Basata sui quantili reali dei dati (molto realistica)
+  z_init_1 <- as.numeric(cut(
+    lf$load_factor, 
+    breaks = quantile(lf$load_factor, probs = seq(0, 1, length.out = H + 1)), 
+    include.lowest = TRUE
+  ))
+  
+  # Catena 2: Assegnazione ciclica standard (uniforme)
+  z_init_2 <- rep(1:H, length.out = nrow(lf))
+  
+  # Catena 3: Assegnazione ciclica invertita rispetto alla precedente
+  z_init_3 <- rep(H:1, length.out = nrow(lf))
+
+  # ----------------------------------------------------------------------------
+  # 2. Definizione delle liste di inizializzazione per i parametri a, b e z
+  # ----------------------------------------------------------------------------
+  mix_inits <- list(
+    # Catena 1: Valori di a crescenti e b decrescenti (componenti distribuite da sinistra a destra)
+    list(
+      a = seq(2, 12, length.out = H), 
+      b = seq(12, 2, length.out = H), 
+      z = z_init_1
+    ),
+    
+    # Catena 2: Valori di a e b invertiti (punti di partenza opposti rispetto alla Catena 1)
+    list(
+      a = seq(15, 5, length.out = H), 
+      b = seq(5, 15, length.out = H), 
+      z = z_init_2
+    ),
+    
+    # Catena 3: Valori più bilanciati e con precisione complessivamente maggiore (parametri più alti)
+    list(
+      a = rep(10, H), 
+      b = rep(10, H), 
+      z = z_init_3
+    )
+  )
+  
+  # 1. Model initialization in JAGS
+  mix_jags_model <- jags.model(
+    textConnection(mixture_model_string),
+    data = mix_data,
+    inits = mix_inits,
+    n.chains = 3,
+    n.adapt = 2000,
+    quiet = TRUE
+  )
+  
+  # 2. Burn-in
+  update(mix_jags_model, n.iter = 5000)
+  
+  # 3. Effective sampling
+  mix_samps <- coda.samples(
+    model = mix_jags_model,
+    variable.names = mix_parameters,
+    n.iter = 10000, #5000
+    thin = 5
+  )
+  
+  # Saving the fit in the list
+  mixture_fits[[paste0("H_", H)]] <- mix_samps
+  
+# 4. Calculating the DIC for model selection
+  cat("Calcolo del DIC per H =", H, "...\n")
+  jags_dic_object <- dic.samples(mix_jags_model, n.iter = 5000)
+  
+  # Somma esplicita delle componenti del DIC
+  dic_values[H] <- sum(jags_dic_object$deviance) + sum(jags_dic_object$penalty)
+}
+# Recovering the DIC from the Single Beta model
+single_dic_object <- dic.samples(jags_model, n.iter = 5000)
+dic_values[1] <- sum(single_dic_object$deviance) + sum(single_dic_object$penalty)
+```
+Model Selection via DIC
+The model with the lowest DIC value is the statistically preferable one, as it offers the best trade-off between goodness of fit (likelihood) and model complexity (number of parameters).
+
+```{r}
+dic_df <- data.frame(
+  Components = 1:5,
+  DIC = dic_values
+)
+print(dic_df)
+
+# DIC plot
+plot(dic_df$Components, dic_df$DIC, type = "b", pch = 19, col = "darkblue",
+     xlab = "Number of components (H)", ylab = "DIC",
+     main = "Model selection via DIC")
+```
+
+Final saving of all Mixture Models
+Save the list containing all the samples and the DIC vector.
+```{r}
+if(!dir.exists("Output/saved_models/")) {
+  dir.create("Output/saved_models/", recursive = TRUE)
+}
+
+saveRDS(mixture_fits, file = "Output/saved_models/beta_mixtures_fits.rds")
+saveRDS(dic_df, file = "Output/saved_models/mixtures_dic.rds")
+cat("All models correctly saved in 'Output/saved_models/'!\n")
+```
+

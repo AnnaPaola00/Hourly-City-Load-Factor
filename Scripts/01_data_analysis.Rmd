@@ -1,0 +1,273 @@
+---
+title: "Hourly City Load Factor - Data Analysis"
+output:
+  html_document:
+    df_print: paged
+    mathjax: default
+  pdf_document: default
+editor_options:
+  markdown:
+    wrap: 72
+---
+
+------------------------------------------------------------------------
+
+The goal of this first script is to explore the data and motivate the
+models used in the rest of the project. The response variable is the
+*hourly load factor*
+
+$$\text{LF}(d,h) = \frac{\bar{P}(d,h)}{\max_{h'} \bar{P}(d,h')},$$
+
+that is, the ratio between the city-wide average load in hour $h$ and
+the highest hourly average of the same day $d$. By construction
+$\text{LF}(d,h) \in [0,1]$: the value is $1$ at the daily-peak hour and
+smallest at the deepest off-peak hour. The data are a uniform random
+subsample of $2000$ (day, hour) cells, and the values are clamped to
+$(10^{-3},\, 1-10^{-3})$ so that the Beta log-density stays finite at
+the boundary.
+
+```{r setup, include=FALSE}
+# Setting project root as working directory (so "Data/..." paths work)
+if (requireNamespace("rstudioapi", quietly = TRUE) && rstudioapi::isAvailable()) {
+  knitr::opts_knit$set(root.dir = rstudioapi::getActiveProject())
+}
+```
+
+## 1. Data load and basic checks
+
+We first load the dataset and look at its basic structure: dimensions,
+variable types and the first rows.
+
+```{r}
+# Clean workspace
+rm(list = ls())
+
+# Load common functions
+source("Scripts/functions.R")
+
+# Load dataset
+lf <- load_load_factor()
+
+# Basic structure
+dim(lf)    # expected: 2000 rows, 3 columns
+str(lf)    # date: chr, hour: int, load_factor: num (=dbl)
+head(lf)
+```
+
+The dataset has three columns: `date` (calendar date, M/D/YYYY), `hour`
+(hour of the day, an integer in $\{0,\dots,23\}$) and `load_factor` (the
+hourly load factor defined above).
+
+Each row is a single (day, hour) cell, and the 2000 rows are a uniform
+random subsample of all the (day, hour) cells of the year, so they are
+not consecutive in time.
+
+```{r}
+# The rows are not ordered in time: dates are scattered
+head(lf$date, 10)
+
+# Number of distinct days actually represented in the sample
+length(unique(lf$date))
+
+# On average, how many hours per day are sampled? (well below 24)
+round(nrow(lf) / length(unique(lf$date)), 2)
+```
+
+Only a few hours per day are observed, spread over the whole year, so
+the sample is not a continuous time series. For this reason we treat the
+problem as density estimation rather than time-series modelling. The
+role of `hour` is explored in the next sections.
+
+The dataset is described as pre-cleaned, so we check that there are no
+missing values and no duplicated rows.
+
+```{r}
+# Missing values per column (expected: all zeros)
+colSums(is.na(lf))
+
+# Duplicated rows (expected: 0)
+sum(duplicated(lf))
+```
+
+Since we will summarise the load factor by hour, we check that the
+sampling is reasonably balanced across the 24 hours: if some hours were
+strongly under-represented, the per-hour summaries would be less
+reliable for them.
+
+```{r}
+# Number of observations per hour
+hour_counts <- table(lf$hour)
+hour_counts
+
+# Range and summary of the counts
+summary(as.numeric(hour_counts))
+
+# Barplot of observations per hour
+barplot(hour_counts,
+        col = "tomato", border = "white",
+        xlab = "Hour of the day", ylab = "Number of observations",
+        main = "Number of observations per hour")
+save_pdf("obs_per_hour")
+```
+
+The counts are fairly uniform across the 24 hours, with no hour being
+strongly over- or under-represented. This is expected, since the data
+are a uniform random subsample of the (day, hour) cells, and it means the
+per-hour summaries are based on comparable sample sizes.
+
+## 2. Summaries
+
+We summarise the `load_factor` response variable and the `hour`
+covariate.
+
+```{r}
+# Response variable
+summary(lf$load_factor)   # min ~0.426, median ~0.733, max 0.999
+
+# Covariate: hour of the day
+summary(lf$hour)
+range(lf$hour)            # expected: 0 to 23
+length(unique(lf$hour))   # expected: 24
+```
+
+The load factor goes from about $0.43$ to $0.999$, with a median around
+$0.73$. It never reaches exactly $0$ or $1$, which is consistent with
+the clamping to $(10^{-3},\,1-10^{-3})$.
+
+## 3. The clamping bound
+
+The load factor was clamped to $(10^{-3},\,1-10^{-3})$ so that the Beta
+log-density stays finite at the boundary. We check how many observations
+actually sit at the upper clamp $1 - 10^{-3} = 0.999$, and whether any
+reach the lower clamp.
+
+```{r}
+# Observations at the upper clamp (1 - 1e-3 = 0.999)
+sum(lf$load_factor >= 1 - 1e-3)
+
+# Observations at the lower clamp (1e-3)
+sum(lf$load_factor <= 1e-3)
+```
+
+Quite a few observations sit exactly at the upper bound $0.999$, while
+none reach the lower bound. So a sizeable group of observations
+corresponds to hours very close to the daily peak. We come back to this
+point when we motivate the mixture model.
+
+## 4. Histogram and empirical density of the load factor
+
+The main exploratory plot is the histogram of `load_factor` with a
+kernel density estimate on top. It shows the *shape* of the
+distribution, which is what we want to model.
+
+```{r}
+hist(lf$load_factor, breaks = 35, freq = FALSE,
+     col = "tomato", border = "white",
+     xlab = "Load factor (hourly / daily peak)",
+     main = "Hourly city load factor - empirical density (n = 2000)")
+lines(density(lf$load_factor, from = 0.01, to = 0.99),
+      col = "darkorange", lwd = 2)
+
+save_pdf("histogram_empirical_density")
+```
+
+The empirical distribution is clearly multimodal, with about three
+regions of high density:
+
+- a lower mode around $0.55$;
+- a central mode around $0.75$;
+- a third concentration near the upper bound $0.99$ (inflated by the
+  clamping).
+
+A single Beta distribution is unimodal, so it cannot reproduce these
+three bumps. This is the main reason for using a **Beta mixture model**,
+where each component can describe one of the three load regimes.
+
+## 5. Load factor by hour of the day
+
+To connect the distribution of the load factor with a possible
+interpretation, we look at how it changes across the 24 hours. We
+compute the mean and the median load factor for each hour.
+
+```{r}
+# Mean and median load factor per hour
+agg_mean   <- tapply(lf$load_factor, lf$hour, mean)
+agg_median <- tapply(lf$load_factor, lf$hour, median)
+hours      <- as.integer(names(agg_mean))
+
+plot(hours, agg_mean, type = "b", pch = 19, col = "tomato", lwd = 2,
+     ylim = range(c(agg_mean, agg_median)),
+     xlab = "Hour of the day", ylab = "Load factor",
+     main = "Mean and median load factor by hour")
+lines(hours, agg_median, type = "b", pch = 17, col = "blue", lwd = 2)
+legend("bottomright", legend = c("Mean", "Median"),
+       col = c("tomato", "blue"), pch = c(19, 17), lwd = 2)
+
+save_pdf("mean_load_by_hour")
+```
+
+The load factor follows a clear daily cycle. It is lowest in the early
+morning (around hour 6), increases during the day, and reaches its
+maximum in the evening (around hour 20), then decreases again. Mean and
+median are almost the same, so the pattern is robust and not caused by a
+few extreme values.
+
+This connects the three modes of the distribution to three parts of the
+day: the lower mode to the night and early-morning hours, the central
+mode to the daytime hours, and the upper mode to the evening peak hours.
+The effect of the hour on the load factor is smooth and cyclical, with
+hour 23 and hour 0 adjacent on the daily clock. Since `hour` is periodic
+by nature, Fourier features are a natural choice when the component
+membership is later modelled as a function of the hour.
+
+The mean/median curve describes the centre of the distribution for each
+hour, but not its spread. Boxplots show the full distribution within
+each hour.
+
+```{r}
+boxplot(load_factor ~ hour, data = lf,
+        col = "gray", border = "tomato",
+        xlab = "Hour of the day", ylab = "Load factor",
+        main = "Load factor distribution by hour")
+
+save_pdf("boxplot_load_by_hour")
+```
+
+The spread changes from hour to hour. The evening peak hours (around 20)
+are tightly concentrated near the upper bound, while the transition
+hours have a wider variability. This agrees with the idea of distinct
+load regimes that are more or less "pure" depending on the time of day.
+
+## 6. Load factor by time-of-day block
+
+The by-hour plots suggest three regimes: low values in the night and
+early-morning hours, intermediate values during the day, and high values
+(close to the daily peak) in the evening. We group the 24 hours into
+three blocks, following the daily cycle seen above, and summarise the
+load factor in each block.
+
+```{r}
+# Define time-of-day blocks based on the observed daily cycle
+lf$tod <- cut(lf$hour,
+              breaks = c(-1, 7, 17, 23),
+              labels = c("Night (0-7)", "Day (8-17)", "Evening (18-23)"))
+
+# Summary of load factor by block
+tod_summary <- aggregate(load_factor ~ tod, data = lf,
+                         FUN = function(x) c(mean = mean(x),
+                                             median = median(x),
+                                             sd = sd(x),
+                                             n = length(x)))
+# Flatten the matrix column into a clean data frame
+tod_summary <- do.call(data.frame, tod_summary)
+colnames(tod_summary) <- c("Block", "Mean", "Median", "SD", "N")
+tod_summary
+```
+
+The three blocks have clearly separated mean load factors, which
+confirms with numbers what the by-hour plot shows. The night block is
+around the lower mode, the day block around the central mode, and the
+evening block near the upper bound. The day block has the smallest
+standard deviation, while the evening block has the largest, because it
+pools hours (18 to 23) whose mean load factor changes quickly, from
+about 0.88 at hour 18 up to almost 1 around hour 20.
